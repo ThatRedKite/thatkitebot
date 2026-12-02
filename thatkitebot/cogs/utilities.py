@@ -35,7 +35,7 @@ from dateutil.relativedelta import relativedelta
 from wand.image import Image as WandImage
 from wand.color import Color as WandColor
 
-from thatkitebot import __main__ as tkb
+from thatkitebot import bot as tkb
 from thatkitebot.embeds.status import gen_embed as status_embed
 from thatkitebot.embeds.about import gen_embed as about_embed
 from thatkitebot.embeds.gdpr import gen_embed as gdpr_embed
