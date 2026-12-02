@@ -67,6 +67,9 @@ This will sync your local copy with the git repo and completely rebuild the cont
 To check the status of the container do `sudo docker container ls` you will see 2 containers `redis:alpine` and `thatkitebot_thatkitebot` that means everything is running.
 Now go to the server that you added the bot to and do +help (or whatever command prefix you chose) to see if it's working.
 
+### Automatic recovery
+The bot container restarts by itself after a crash. A healthcheck also kills and restarts it if it hangs or can't reach Discord for 10 minutes; the reason and the stack of the hung bot are written to the docker logs. A container stopped with `docker-compose stop` stays stopped.
+
 ### Stopping
 ```
 sudo docker-compose stop

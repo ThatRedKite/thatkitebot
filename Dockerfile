@@ -27,6 +27,7 @@ WORKDIR /app/
 # copy the bot stuff 
 COPY ./requirements.txt /tmp/requirements.txt
 COPY ./thatkitebot /app/thatkitebot
+COPY ./docker/healthcheck.py /app/healthcheck.py
 
 # install python package dependencies
 RUN /app/thatkitebot-venv/bin/pip3 install -r /tmp/requirements.txt
