@@ -113,7 +113,8 @@ async def units_converter(expression: str, target_unit: str = "") -> tuple:
     """Asynchronous wrapper for the units command."""
     
     # Construct the command to be executed.
-    cmd = ["units", "-t", expression]
+    # the -- prevents the user input from being interpreted as options, some of which can write files
+    cmd = ["units", "-t", "--", expression]
     
     if target_unit:
         cmd.append(target_unit)
@@ -123,10 +124,16 @@ async def units_converter(expression: str, target_unit: str = "") -> tuple:
 
     # Run the command asynchronously and capture the output.
     proc = await asyncio.create_subprocess_exec(*cmd,
+                                                stdin=subprocess.DEVNULL,
                                                 stdout=subprocess.PIPE,
                                                 stderr=subprocess.PIPE)
     
-    stdout, stderr = await proc.communicate()
+    try:
+        stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout=10)
+    except asyncio.TimeoutError:
+        proc.kill()
+        await proc.wait()
+        return None, None, None, "The calculation took too long."
     
     #print("got stdout:")
     #print(stdout)

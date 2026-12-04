@@ -89,7 +89,7 @@ class ListenerCog(commands.Cog):
                     
                 if not isinstance(e, (NotEnoughMessagesException, StarboardDisabledException)):
                     await errormsg(ctx, f"An error has occurred: {type(e)}")
-                    self.bot.logger.error("Error during command: %s", e, exc_info=True)
+                    self.bot.logger.error("Error during command: %s", e, exc_info=e)
 
             case _ :
                 await errormsg(ctx, f"An error has occurred: {type(e)}")
@@ -102,7 +102,7 @@ class ListenerCog(commands.Cog):
                 if self.bot.debug_mode:
                     await errormsg(ctx, repr(e))
 
-                self.bot.logger.error("Error during command: %s", e, exc_info=True)
+                self.bot.logger.error("Error during command: %s", e, exc_info=e)
             
             case discord.errors.CheckFailure:
                 await errormsg(ctx, "A check has failed! This command might be disabled on the server or you lack permission")
@@ -129,13 +129,20 @@ class ListenerCog(commands.Cog):
             
         except ConnectionError as exc:
             self.logger.critical(f"REDIS: Lost connection to at least one redis instance!! Message: {repr(exc)}")
+
+        except Exception:
+            # any other exception would stop this loop for good
+            self.logger.exception("Database ping failed")
     
     # execs the cache pipeline every 60 seconds
     @tasks.loop(seconds=60, reconnect=True)
     async def cache_update(self) -> None:
         # commit pending writes
-        async with self.bot.cache_lock:
+        try:
+            async with self.bot.cache_lock:
                 await self.cache.exec()
+        except Exception:
+            self.logger.exception("Cache update failed")
 
     @commands.Cog.listener()
     async def on_connect(self) -> None:

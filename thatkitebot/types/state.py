@@ -29,12 +29,18 @@ from thatkitebot.tkb_redis.cache import RedisCacheSyncPartial, RedisCacheSync, d
 
 import asyncio
 import copy
+import functools
 import logging
+import time
 from datetime import timedelta
 
 import discord
+from redis.exceptions import RedisError
 
 discord_logger = logging.getLogger("discord")
+
+# how long to skip the cache after redis failed, so an outage doesn't block the event loop on every event
+CACHE_RETRY_DELAY = 5
 
 # only caches messages with redis
 class PartiallyCachedState(discord.state.ConnectionState):
@@ -45,13 +51,64 @@ class PartiallyCachedState(discord.state.ConnectionState):
 
         super().__init__(dispatch=dispatch, handlers=handlers, hooks=hooks, http=http, loop=loop, **options)
 
+        # py-cord lets exceptions from parsers escape, which ends the whole bot.
+        # A failed READY leaves the bot unusable though, so that one should still crash (and restart) it.
+        for event, parser in self.parsers.items():
+            if event != "READY":
+                self.parsers[event] = self._guard_parser(event, parser)
+
+    def _guard_parser(self, event: str, parser):
+        @functools.wraps(parser)
+        def guarded(data):
+            try:
+                return parser(data)
+            except Exception:
+                self.logger.exception(f"Dropped gateway event {event} because it failed to parse")
+
+        return guarded
+
+    _cache_retry_at = 0.0
+    _pending_deletes = ()
+
+    def _cache_call(self, func, *args, is_delete: bool = False):
+        """
+        Calls a cache function, returns None if that fails. The cache being unavailable must not stop events.
+        Failed deletes are repeated once redis is back, so deleted messages don't stay in the cache.
+        """
+        if is_delete:
+            self._pending_deletes += ((func, args),)
+
+        if time.monotonic() < self._cache_retry_at:
+            return None
+
+        try:
+            while self._pending_deletes:
+                delete, delete_args = self._pending_deletes[0]
+                try:
+                    delete(*delete_args)
+                except RedisError:
+                    raise
+                except Exception:
+                    self.logger.exception("Failed to delete a message from the cache")
+                self._pending_deletes = self._pending_deletes[1:]
+
+            return None if is_delete else func(*args)
+        except RedisError as e:
+            self._cache_retry_at = time.monotonic() + CACHE_RETRY_DELAY
+            self.logger.error(f"REDIS: Message cache failed, skipping it for {CACHE_RETRY_DELAY}s. Message: {repr(e)}")
+        except Exception:
+            self.logger.exception("Message cache failed")
+
+        return None
 
     def parse_message_create(self, data):
         channel, _ = self._get_guild_channel(data)
-        self.r_cache.add_message_dict(data)
+        self._cache_call(self.r_cache.add_message_dict, data)
         # channel would be the correct type here
         message = self.create_message(channel=channel, data=data)  # type: ignore
-        
+        if message is None:
+            return
+
         # cache the message
         self.dispatch("message", message)
 
@@ -69,7 +126,7 @@ class PartiallyCachedState(discord.state.ConnectionState):
 
         found = self._get_message(raw.message_id)
         raw.cached_message = found
-        self.r_cache.expire_message_now(raw.message_id, raw.guild_id, raw.channel_id)
+        self._cache_call(self.r_cache.expire_message_now, raw.message_id, raw.guild_id, raw.channel_id, is_delete=True)
         self.dispatch("raw_message_delete", raw)
         
         if found is not None:
@@ -81,7 +138,7 @@ class PartiallyCachedState(discord.state.ConnectionState):
         #TODO: implement cached message retrieval here
         raw.cached_messages = []
 
-        self.r_cache.mass_expire_messages(raw.message_ids, raw.guild_id, raw.channel_id)
+        self._cache_call(self.r_cache.mass_expire_messages, raw.message_ids, raw.guild_id, raw.channel_id, is_delete=True)
         self.dispatch("raw_bulk_message_delete", raw)
 
     def parse_message_reaction_add(self, data) -> None:
@@ -108,7 +165,7 @@ class PartiallyCachedState(discord.state.ConnectionState):
             
             if (user := (raw.member or self._get_reaction_user(message.channel, raw.user_id))) and message:
                 reaction = message._add_reaction(data, emoji, raw.user_id)
-                self.r_cache.add_message_object(message)
+                self._cache_call(self.r_cache.add_message_object, message)
                 self.dispatch("reaction_add", reaction, user)
 
     def parse_message_reaction_remove_all(self, data) -> None:
@@ -118,7 +175,7 @@ class PartiallyCachedState(discord.state.ConnectionState):
         if (message := self._get_message(data.get("message_id"))) is not None:
             old_reactions = message.reactions.copy()
             message.reactions.clear()
-            self.r_cache.add_message_object(message)
+            self._cache_call(self.r_cache.add_message_object, message)
             self.dispatch("reaction_clear", message, old_reactions)
 
     def parse_message_reaction_remove(self, data) -> None:
@@ -143,7 +200,7 @@ class PartiallyCachedState(discord.state.ConnectionState):
             emoji = self._upgrade_partial_emoji(emoji)
             try:
                 reaction = message._remove_reaction(data, emoji, raw.user_id)
-                self.r_cache.add_message_object(message)
+                self._cache_call(self.r_cache.add_message_object, message)
             except (AttributeError, ValueError):  # eventual consistency lol
                 pass
             else:
@@ -162,7 +219,7 @@ class PartiallyCachedState(discord.state.ConnectionState):
         if message is not None:
             try:
                 reaction = message._clear_emoji(emoji)
-                self.r_cache.add_message_object(message)
+                self._cache_call(self.r_cache.add_message_object, message)
             except (AttributeError, ValueError):  # eventual consistency lol
                 pass
             else:
@@ -177,7 +234,7 @@ class PartiallyCachedState(discord.state.ConnectionState):
             new_message: Message = copy.copy(message)
             
             original_data.update(data) # update the original data
-            self.r_cache.add_message_dict(original_data) # add updated data to the cache
+            self._cache_call(self.r_cache.add_message_dict, original_data) # add updated data to the cache
             new_message._update(data) # update the message object
 
             raw.cached_message = message
@@ -196,16 +253,17 @@ class PartiallyCachedState(discord.state.ConnectionState):
                 data["message_reference"].update({"channel_id": data["channel_id"]})
         try:
             return Message(state=self, channel=channel, data=data)
-        except KeyError:
-            self.logger.error(f"failed to create message {data["id"]} due to KeyError")
+        except Exception:
+            self.logger.exception(f"failed to create message {data.get("id")}")
+            return None
         
     def _get_message(self, msg_id: int) -> Message:
-        if (data := self.r_cache.get_message_dict(msg_id)) is not None:
+        if (data := self._cache_call(self.r_cache.get_message_dict, msg_id)) is not None:
             channel, _ = self._get_guild_channel(data)
             return self.create_message(channel=channel, data=data)
     
     def _get_message_with_data(self, msg_id: int) -> tuple[Message, dict]:
-        if (data := self.r_cache.get_message_dict(msg_id)) is not None:
+        if (data := self._cache_call(self.r_cache.get_message_dict, msg_id)) is not None:
             channel, _ = self._get_guild_channel(data)
             a = copy.copy(data)
             message = self.create_message(channel=channel, data=a)

@@ -26,6 +26,7 @@ SOFTWARE.
 
 #region imports
 import asyncio
+import logging
 from datetime import timedelta
 from typing import Optional, Union
 from threading import Lock
@@ -34,6 +35,8 @@ import discord.state
 import discord
 from redis import asyncio as aioredis
 import redis as syncredis
+from redis.backoff import NoBackoff
+from redis.retry import Retry
 
 from thatkitebot.base.channels import get_channel
 
@@ -44,6 +47,11 @@ from .settings import RedisFlags
 
 from thatkitebot.types.message import Message
 #endregion
+
+logger = logging.getLogger("global")
+
+# the sync client runs on the event loop, so it has to give up quickly
+SYNC_OPTIONS = dict(socket_timeout=2, socket_connect_timeout=2, retry=Retry(NoBackoff(), 1))
 
 class LUT_Keys(discord.Enum):
     AUTHOR = "id_to_author"
@@ -77,6 +85,28 @@ class RedisCacheAsync:
         self.user_pipeline      =   self.user_cache.pipeline(transaction=True)
 
         self.lock = asyncio.Lock()
+        self._pipeline_sources = {
+            "id_pipeline": self.lut,
+            "message_pipeline": self.message_cache,
+            "channel_pipeline": self.channel_cache,
+            "guild_pipeline": self.guild_cache,
+            "user_pipeline": self.user_cache,
+        }
+        self._pipeline_locks = {name: asyncio.Lock() for name in self._pipeline_sources}
+
+    async def _execute(self, name: str):
+        """
+        Commits the pending commands of a pipeline.
+        The pipeline is replaced first, because executing one pipeline from multiple tasks at once leaks connections.
+        The lock makes sure that everything queued before this call is committed when it returns.
+        """
+        async with self._pipeline_locks[name]:
+            pipeline = getattr(self, name)
+            if not pipeline.command_stack:
+                return []
+
+            setattr(self, name, self._pipeline_sources[name].pipeline(transaction=pipeline.is_transaction))
+            return await pipeline.execute()
 
 
     @property
@@ -93,11 +123,11 @@ class RedisCacheAsync:
             pipeline.command_stack.clear()
 
     async def exec(self):    
-        for pipeline in self._pipelines:
+        for name in self._pipeline_locks:
             try:
-                await pipeline.execute(),
-            except:
-                continue
+                await self._execute(name)
+            except Exception as e:
+                logger.error(f"REDIS: Failed to commit {name}: {repr(e)}")
 
     async def compressed_write_hash(self, pipeline, name: str, key: str, dict_data:dict):
         return await pipeline.hset(name, key, compress_data(dict_data))
@@ -129,7 +159,7 @@ class RedisCacheAsync:
     async def get_user_object(self, user_id: int):
         # exectue the write pipeline to commit any pending changes before reading 
         # User Pipeline
-        await self.user_pipeline.execute()
+        await self._execute("user_pipeline")
 
         if data := await self.compressed_read_key(self.user_cache, str(user_id)):
             # reconstruct the color thingy
@@ -144,7 +174,7 @@ class RedisCacheAsync:
     async def get_user_dict(self, user_id: int):
         # exectue the write pipeline to commit any pending changes before reading 
         # User Pipeline 
-        await self.user_pipeline.execute()
+        await self._execute("user_pipeline")
 
         if data := await self.compressed_read_key(self.user_cache, str(user_id)):
             return data
@@ -161,7 +191,7 @@ class RedisCacheAsync:
     async def get_author_id(self, message_id: Union[int, str]):
         # exectue the write pipeline to commit any pending changes before reading
         # ID pipeline
-        await self.id_pipeline.execute()
+        await self._execute("id_pipeline")
 
         raw = await self.lut.hget(LUT_Keys.AUTHOR.value, str(message_id))
         if raw is not None:
@@ -184,7 +214,7 @@ class RedisCacheAsync:
     async def get_channel_id(self, message_id: Union[int, str]):
         # exectue the write pipeline to commit any pending changes before reading
         # ID pipeline
-        await self.id_pipeline.execute()
+        await self._execute("id_pipeline")
 
         raw = await self.lut.hget(LUT_Keys.CHANNEL.value, str(message_id))
         if raw is not None:
@@ -195,7 +225,7 @@ class RedisCacheAsync:
     async def get_guild_id(self, message_id: Union[int, str]):
         # exectue the write pipeline to commit any pending changes before reading 
         # uses ID pipeline
-        await self.id_pipeline.execute()
+        await self._execute("id_pipeline")
 
         raw = await self.lut.hget(LUT_Keys.GUILD.value, str(message_id))
         if raw is not None:
@@ -207,7 +237,7 @@ class RedisCacheAsync:
         # exectue the write pipeline to commit any pending changes before reading 
         # uses ID pipeline
 
-        await self.id_pipeline.execute()
+        await self._execute("id_pipeline")
         raw = await self.lut.hget(LUT_Keys.CHANNEL_TO_GUILD.value, str(channel_id))
         if raw is not None:
             return int(raw.decode("ASCII"))
@@ -220,10 +250,10 @@ class RedisCacheAsync:
         # ID pipeline, Message pipeline, Channel Pipeline, User Pipeline
 
         self.bot.sync_cache.exec()
-        await self.id_pipeline.execute()
-        await self.message_pipeline.execute()
-        await self.channel_pipeline.execute()
-        await self.user_pipeline.execute()
+        await self._execute("id_pipeline")
+        await self._execute("message_pipeline")
+        await self._execute("channel_pipeline")
+        await self._execute("user_pipeline")
 
         if user_id:
             scan_pattern = f"{channel.guild.id}:{user_id}:{channel.id}:*"
@@ -239,16 +269,19 @@ class RedisCacheAsync:
                 # None is returned if we can't decrypt the message, so we need to skip it explicitly
                 if message_data is None:
                     continue
-                yield self.bot._connection.create_message(channel=channel, data=message_data)
-                
+                message = self.bot._connection.create_message(channel=channel, data=message_data)
+                if message is None:
+                    continue
+                yield message
+
             else:
                 break
             counter += 1
 
     async def expire_message_now(self, message_id: int, guild_id: Optional[int]=None, channel_id: Optional[int]=None, author_id: Optional[int]=None):
         # Commit pending writes before shortening the TTL so any queued commands don't reset it
-        await self.message_pipeline.execute()
-        await self.id_pipeline.execute()
+        await self._execute("message_pipeline")
+        await self._execute("id_pipeline")
         guild_id, author_id, channel_id = await self._get_ids(message_id, guild_id, channel_id, author_id)
 
         if guild_id and author_id and channel_id:
@@ -261,8 +294,8 @@ class RedisCacheAsync:
             await self.id_pipeline.hdel(LUT_Keys.AUTHOR.value, str(message_id))
             await self.id_pipeline.hdel(LUT_Keys.CHANNEL.value, str(message_id))
             await self.id_pipeline.hdel(LUT_Keys.GUILD.value, str(message_id))
-            await self.message_pipeline.execute()
-            await self.id_pipeline.execute()
+            await self._execute("message_pipeline")
+            await self._execute("id_pipeline")
 
     async def mass_expire_messages(self, message_ids: list[int], guild_id: int, channel_id: int):
         names = []
@@ -279,12 +312,12 @@ class RedisCacheAsync:
         if names:
             # redis cache needs the list unpacked
             await self.message_pipeline.delete(*names)
-        await self.message_pipeline.execute()
-        await self.id_pipeline.execute()
+        await self._execute("message_pipeline")
+        await self._execute("id_pipeline")
 
     async def get_message_dict(self, message_id: int, guild_id: Optional[int]=None, channel_id: Optional[int]=None, author_id: Optional[int]=None, fetch=True) -> Optional[dict]:
-        await self.id_pipeline.execute()
-        await self.message_pipeline.execute()
+        await self._execute("id_pipeline")
+        await self._execute("message_pipeline")
 
         guild_id, author_id, channel_id = await self._get_ids(message_id, guild_id, channel_id, author_id)
                 
@@ -342,9 +375,9 @@ class RedisCacheAsync:
         # exectue the write pipeline to commit any pending changes before reading 
 
         # ID Pipeline, Channel Pipeline, Guild Pipeline
-        await self.channel_pipeline.execute()
-        await self.id_pipeline.execute()
-        await self.guild_pipeline.execute()
+        await self._execute("channel_pipeline")
+        await self._execute("id_pipeline")
+        await self._execute("guild_pipeline")
         
         if channel_data := await self.get_channel_dict(channel_id, fetch):
             if guild := await self.get_guild_object(guild_id, fetch):
@@ -355,7 +388,7 @@ class RedisCacheAsync:
     async def get_channel_dict(self, channel_id: int, fetch=True) -> dict:
         # exectue the write pipeline to commit any pending changes before reading 
         # Channel Pipeline
-        await self.channel_pipeline.execute()
+        await self._execute("channel_pipeline")
         if channel_data := await self.compressed_read_key(self.channel_cache, str(channel_id)):
             return channel_data
         
@@ -372,7 +405,7 @@ class RedisCacheAsync:
         guild_data = await self.state.http.get_guild(guild_id)
 
         # Guild Pipeline
-        await self.guild_pipeline.execute()
+        await self._execute("guild_pipeline")
         await self.compressed_write_key(self.guild_pipeline, str(guild_id), guild_data)
 
         # return the guild object for good measure as well
@@ -394,7 +427,7 @@ class RedisCacheAsync:
     async def get_guild_dict(self, guild_id: int, with_counts=False, fetch=True) -> dict:
         # exectue the write pipeline to commit any pending changes before reading 
         # Guild Pipeline
-        await self.guild_pipeline.execute()
+        await self._execute("guild_pipeline")
 
         if data := await self.compressed_read_key(self.guild_cache, str(guild_id)):
             return data
@@ -430,9 +463,9 @@ class RedisCacheSyncPartial:
         self.persistent_host = kwargs.get("persistent_host", "thatkitebot_redis")
         self.host = kwargs.get("host", "thatkitebot_redis_cache") 
 
-        self.lut            =   syncredis.Redis(host=self.persistent_host, db=15, decode_responses=False)
-        self.user_flags     =   syncredis.Redis(host=self.persistent_host, db=1, decode_responses=False)
-        self.message_cache  =   syncredis.Redis(host=self.host, db=0, decode_responses=False)
+        self.lut            =   syncredis.Redis(host=self.persistent_host, db=15, decode_responses=False, **SYNC_OPTIONS)
+        self.user_flags     =   syncredis.Redis(host=self.persistent_host, db=1, decode_responses=False, **SYNC_OPTIONS)
+        self.message_cache  =   syncredis.Redis(host=self.host, db=0, decode_responses=False, **SYNC_OPTIONS)
 
         self.id_pipeline        =   self.lut.pipeline(transaction=True)
         self.message_pipeline   =   self.message_cache.pipeline(transaction=False)
@@ -485,15 +518,16 @@ class RedisCacheSyncPartial:
         guild_id, author_id, channel_id = self._get_ids(message_id, guild_id, channel_id, author_id)
 
         if message_id:
-            # clean up the LUT 
-            self.id_pipeline.hdel(LUT_Keys.AUTHOR.value, str(message_id))
-            self.id_pipeline.hdel(LUT_Keys.CHANNEL.value, str(message_id))
-            self.id_pipeline.hdel(LUT_Keys.GUILD.value, str(message_id))
-
+            # this has to happen before the LUT cleanup, a retry couldn't find the author otherwise
             if guild_id and author_id and channel_id:
                 entry_name = f"{guild_id}:{author_id}:{channel_id}:{message_id}"
                 # expire message in 10 seconds
                 self.message_cache.expire(entry_name, timedelta(seconds=10), lt=True)
+
+            # clean up the LUT 
+            self.id_pipeline.hdel(LUT_Keys.AUTHOR.value, str(message_id))
+            self.id_pipeline.hdel(LUT_Keys.CHANNEL.value, str(message_id))
+            self.id_pipeline.hdel(LUT_Keys.GUILD.value, str(message_id))
 
         self.message_pipeline.execute()
         self.id_pipeline.execute()
@@ -615,12 +649,12 @@ class RedisCacheSync(RedisCacheSyncPartial):
         self.persistent_host = kwargs.get("persistent_host", "thatkitebot_redis")
         self.host = kwargs.get("host", "thatkitebot_redis_cache") 
         
-        self.lut            =   syncredis.Redis(host=self.persistent_host, db=15, decode_responses=False)
-        self.user_flags     =   syncredis.Redis(host=self.persistent_host, db=1, decode_responses=False)
-        self.message_cache  =   syncredis.Redis(host=self.host, db=0, decode_responses=False)
-        self.guild_cache    =   syncredis.Redis(host=self.host, db=1, decode_responses=False)
-        self.channel_cache  =   syncredis.Redis(host=self.host, db=2, decode_responses=False)
-        self.user_cache     =   syncredis.Redis(host=self.host, db=3, decode_responses=False)
+        self.lut            =   syncredis.Redis(host=self.persistent_host, db=15, decode_responses=False, **SYNC_OPTIONS)
+        self.user_flags     =   syncredis.Redis(host=self.persistent_host, db=1, decode_responses=False, **SYNC_OPTIONS)
+        self.message_cache  =   syncredis.Redis(host=self.host, db=0, decode_responses=False, **SYNC_OPTIONS)
+        self.guild_cache    =   syncredis.Redis(host=self.host, db=1, decode_responses=False, **SYNC_OPTIONS)
+        self.channel_cache  =   syncredis.Redis(host=self.host, db=2, decode_responses=False, **SYNC_OPTIONS)
+        self.user_cache     =   syncredis.Redis(host=self.host, db=3, decode_responses=False, **SYNC_OPTIONS)
 
         self.id_pipeline        =   self.lut.pipeline(transaction=True)
         self.message_pipeline   =   self.message_cache.pipeline(transaction=False)
@@ -729,19 +763,19 @@ class RedisCacheSync(RedisCacheSyncPartial):
     
     def mass_expire_messages(self, message_ids: list[int], guild_id: int, channel_id: int):
         names = []
+        cached_ids = []
 
         for message_id in message_ids:
             if author_id := self.get_author_id(message_id):
                 names.append(f"{guild_id}:{author_id}:{channel_id}:{message_id}")
-                self.id_pipeline.hdel(LUT_Keys.AUTHOR.value, str(message_id))
-                self.id_pipeline.hdel(LUT_Keys.CHANNEL.value, str(message_id))
-                self.id_pipeline.hdel(LUT_Keys.GUILD.value, str(message_id))
+                cached_ids.append(str(message_id))
 
-            else:
-                continue
-        
         if names:
+            # this has to happen before the LUT cleanup, a retry couldn't find the authors otherwise
             self.message_pipeline.delete(*names)
             self.message_pipeline.execute(raise_on_error=False)
+
+            for key in (LUT_Keys.AUTHOR, LUT_Keys.CHANNEL, LUT_Keys.GUILD):
+                self.id_pipeline.hdel(key.value, *cached_ids)
             self.id_pipeline.execute()
 #endregion
