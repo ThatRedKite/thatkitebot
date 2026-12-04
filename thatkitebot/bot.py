@@ -50,7 +50,7 @@ from discord.ext import commands
 from dulwich.repo import Repo
 from thatkitebot.types.state import PartiallyCachedState
 
-from .heartbeat import heartbeat_loop, wait_for_login_slot
+from .heartbeat import dump_tasks, heartbeat_loop, wait_for_login_slot
 from .extensions import ENABLED_EXTENSIONS
 from .tkb_redis.cache import RedisCacheAsync, RedisCacheSync
 from .tkb_redis.encryption import MessageCacheCipher
@@ -293,6 +293,8 @@ class ThatKiteBot(commands.Bot, ABC):
     async def start(self, token: str, *, reconnect: bool = True) -> None:
         # write the heartbeat for the docker healthcheck; keep a reference so it isn't garbage collected
         self.heartbeat_task = asyncio.create_task(heartbeat_loop(self))
+        # lets the healthcheck log what every task is waiting on before it kills a bot that stopped responding
+        asyncio.get_running_loop().add_signal_handler(signal.SIGUSR2, dump_tasks, self)
 
         # set up the aiohttp client
         self.logger.info("Starting aiohttp client…")

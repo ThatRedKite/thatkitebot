@@ -88,7 +88,7 @@ class BetterHelpCommand(commands.HelpCommand):
             e = discord.Embed(title=bot.user.name)  # create the embed
 
             e.add_field(name='Contribute at', value=info['repo'], inline=False)  # include the repo in the header
-            e.add_field(name='For help about a specific command use:', value='`+help <command>`', inline=False)
+            e.add_field(name='For help about a specific command use:', value=f'`{self.context.prefix}help <command>`', inline=False)
             e.color = self.context.bot.user.color
             cog: commands.Cog
             if len(cmds) > 10:
@@ -107,7 +107,7 @@ class BetterHelpCommand(commands.HelpCommand):
                 else:
                     e.add_field(name=cog.qualified_name, value=h, inline=True)
 
-            e.set_footer(text='Made with ❤️\nUse `+help <command>` to get detailed help about a specific command.')
+            e.set_footer(text=f'Made with ❤️\nUse `{self.context.prefix}help <command>` to get detailed help about a specific command.')
             embed_pages.append(e)
 
 
@@ -120,7 +120,7 @@ class BetterHelpCommand(commands.HelpCommand):
 
         slash_page = discord.Embed(title=bot.user.name)
         slash_page.add_field(name='Contribute at', value=info['repo'], inline=False)
-        slash_page.set_footer(text='Made with ❤️\nBlue highlighted commands can be pressed to execute them. Others are group commands. Type their name to get the subcommands.')
+        slash_page.set_footer(text=f'Made with ❤️\nBlue highlighted commands can be pressed to execute them. Others are group commands. Type their name to get the subcommands.')
 
         if len(slash_strings) > 10:
             for chunk in list_chunker(slash_strings, int(len(slash_strings) / 2) + 1):

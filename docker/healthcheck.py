@@ -18,6 +18,8 @@ START_GRACE = 300  # time the bot has to write its first heartbeat
 LOOP_TIMEOUT = 120  # event loop did not run for this long
 GATEWAY_UNHEALTHY = 120  # no connection to discord, only report it
 GATEWAY_TIMEOUT = 600  # no connection to discord and py-cord did not manage to reconnect
+REST_UNHEALTHY = 180  # requests to the discord API hang, only report it
+REST_TIMEOUT = 600  # requests to the discord API hang, the bot looks online but can't reply
 
 
 def find_bot() -> int | None:
@@ -67,6 +69,14 @@ def evaluate(now: float, started: float, heartbeat: dict | None) -> tuple[str, s
     if gateway_age > GATEWAY_UNHEALTHY:
         return "unhealthy", f"not connected to discord for {gateway_age:.0f}s"
 
+    # heartbeats from before the REST probe existed don't have this
+    if "rest" in heartbeat:
+        rest_age = now - heartbeat["rest"]
+        if rest_age > REST_TIMEOUT:
+            return "kill", f"no request to the discord API completed for {rest_age:.0f}s"
+        if rest_age > REST_UNHEALTHY:
+            return "unhealthy", f"no request to the discord API completed for {rest_age:.0f}s"
+
     return "ok", "ok"
 
 
@@ -87,6 +97,10 @@ def main() -> int:
                 f.write(message)
         except OSError:
             pass
+        if "event loop" not in reason:
+            # the event loop still runs, so the bot can log what each asyncio task is waiting on
+            os.kill(pid, signal.SIGUSR2)
+            time.sleep(2)
         os.kill(pid, signal.SIGUSR1)  # faulthandler dumps the stack of every thread
         time.sleep(1)
         try:

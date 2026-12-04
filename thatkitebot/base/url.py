@@ -32,7 +32,6 @@ from random import choice, choices
 from random import randrange
 import aiohttp
 import discord
-import xkcd
 from bs4 import BeautifulSoup
 from thatkitebot.base.exceptions import NoImageFoundException
 from thatkitebot.base.util import EmbedColors as ec
@@ -93,25 +92,41 @@ async def get_inspirobot_url(session: aiohttp.ClientSession) -> discord.Embed:
     return embed
 
 
-async def get_xkcd(args=None) -> discord.Embed | None:
+async def _get_xkcd_json(session: aiohttp.ClientSession, number: int | None = None) -> dict | None:
+    path = f"{number}/info.0.json" if number is not None else "info.0.json"
+    async with session.get(f"https://xkcd.com/{path}", timeout=aiohttp.ClientTimeout(total=10)) as r:
+        if r.status != 200:
+            return None
+        return await r.json()
+
+
+async def get_xkcd(session: aiohttp.ClientSession, args=None) -> discord.Embed | None:
     if args is not None:
-        if "l" in str(args).lower() or "latest" in str(args).lower():
-            comic = xkcd.getLatestComic()
+        if "l" in str(args).lower():
+            comic = await _get_xkcd_json(session)
         else:
             try:
-                comic = xkcd.getComic(int(args))
-            except:
+                comic = await _get_xkcd_json(session, int(args))
+            except ValueError:
                 return None
     else:
-        comic = xkcd.getRandomComic()
-    embed = discord.Embed(title=f"{comic.title}", color=ec.blood_orange)
-    embed.add_field(name="​", value=f"{comic.altText}")
-    embed.set_image(url=f"{comic.imageLink}")
+        if (latest := await _get_xkcd_json(session)) is None:
+            return None
+        # comic 404 doesn't exist
+        number = choice([n for n in range(1, latest["num"] + 1) if n != 404])
+        comic = await _get_xkcd_json(session, number)
+
+    if comic is None:
+        return None
+
+    embed = discord.Embed(title=comic["title"], color=ec.blood_orange)
+    embed.add_field(name="​", value=comic["alt"])
+    embed.set_image(url=comic["img"])
     return embed
 
 
 async def get_contributor_json(session: aiohttp.ClientSession):
-    headers = {"User-Agent": "ThatkiteBot/3.6", "content-type": "text/html"}
+    headers = {"User-Agent": "ThatkiteBot/4.1", "content-type": "text/html"}
     async with session.get(
             f"https://api.github.com/repos/ThatRedKite/thatkitebot/contributors?q=contributions&order=desc",
             headers=headers) as r:

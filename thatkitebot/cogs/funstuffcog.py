@@ -231,7 +231,7 @@ class FunStuff(commands.Cog, name="fun commands"):
     @commands.command(name="xkcd", aliases=["comic", "xkcdcomic"])
     async def _xkcd(self, ctx, *, args=None) -> None:
         """Send a random or specific xkcd comic"""
-        embed = await url.get_xkcd(args)
+        embed = await url.get_xkcd(self.bot.aiohttp_session, args)
         if embed is None:
             await util.errormsg(ctx, "Invalid arguments")
             return
